@@ -319,12 +319,12 @@ def watchdog_scan(dry_run=False):
                 else:
                     send_ownership_alert(f"AUTO TP NOT CONFIRMED: {symbol}. {err_msg}", dry_run=dry_run)
 
-            # Get current price
+            # Get Mark Price
             try:
-                r = requests.get(f'https://fapi.binance.com/fapi/v1/ticker/price?symbol={symbol}', timeout=5)
-                current_price = float(r.json()['price'])
+                r = requests.get(f'https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol}', timeout=5)
+                current_price = float(r.json()['markPrice'])
             except Exception as e:
-                print(f"    ⚠️ Skip: can't get price\n")
+                print(f"    ⚠️ Skip: can't get mark price\n")
                 continue
             
             # Get Supertrend SL
