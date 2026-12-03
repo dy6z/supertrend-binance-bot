@@ -61,8 +61,12 @@ def price_to_precision(symbol, price):
     return f"{rounded:.{decimals}f}"
 
 def sign(params):
-    params['timestamp'] = int(time.time() * 1000)
-    params['recvWindow'] = 10000
+    try:
+        r = requests.get(f'{BASE}/fapi/v1/time', timeout=5)
+        params['timestamp'] = r.json()['serverTime']
+    except Exception:
+        params['timestamp'] = int(time.time() * 1000)
+    params['recvWindow'] = 20000
     qs = '&'.join(f'{k}={v}' for k, v in params.items())
     sig = hmac.new(SECRET.encode(), qs.encode(), hashlib.sha256).hexdigest()
     return f"{qs}&signature={sig}"
@@ -72,28 +76,43 @@ H = {'X-MBX-APIKEY': KEY}
 def binance_request(method, path, params=None):
     if params is None: params = {}
     url = f"{BASE}{path}"
-    try:
-        if method == 'GET':
-            r = requests.get(f"{url}?{sign(params)}", headers=H, timeout=10)
-        elif method == 'POST':
-            r = requests.post(f"{url}?{sign(params)}", headers=H, timeout=10)
-        elif method == 'DELETE':
-            r = requests.delete(f"{url}?{sign(params)}", headers=H, timeout=10)
-        else:
-            return None
-        
-        if 'application/json' in r.headers.get('Content-Type', ''):
-            data = r.json()
-            if r.status_code >= 400:
-                print(f"Binance API error {r.status_code}: {data}")
+    for attempt in range(3):
+        try:
+            if method == 'GET':
+                r = requests.get(f"{url}?{sign(params)}", headers=H, timeout=10)
+            elif method == 'POST':
+                r = requests.post(f"{url}?{sign(params)}", headers=H, timeout=10)
+            elif method == 'DELETE':
+                r = requests.delete(f"{url}?{sign(params)}", headers=H, timeout=10)
+            else:
                 return None
-            return data
-        else:
-            print(f"API non-JSON response ({r.status_code})")
-            return None
-    except Exception as e:
-        print(f"Request exception {path}: {e}")
-        return None
+            
+            if 'application/json' in r.headers.get('Content-Type', ''):
+                data = r.json()
+                if r.status_code >= 400:
+                    code = int(data.get('code', 0) or 0) if isinstance(data, dict) else 0
+                    if code in (-1021, -1022, -2015) and attempt < 2:
+                        time.sleep(0.5)
+                        continue
+                    print(f"Binance API error {r.status_code}: {data}")
+                    return None
+                if isinstance(data, dict) and int(data.get('code', 0) or 0) < 0:
+                    code = int(data.get('code'))
+                    if code in (-1021, -1022, -2015) and attempt < 2:
+                        time.sleep(0.5)
+                        continue
+                    print(f"Binance API error payload: {data}")
+                    return None
+                return data
+            else:
+                print(f"API non-JSON response ({r.status_code})")
+                return None
+        except Exception as e:
+            if attempt == 2:
+                print(f"Request exception {path}: {e}")
+                return None
+            time.sleep(0.5)
+    return None
 
 def get_positions():
     data = binance_request('GET', '/fapi/v2/positionRisk')
@@ -128,7 +147,7 @@ def place_algo_tp(symbol, side, price, qty):
         'stopPrice': rounded,
         'triggerPrice': rounded,
         'quantity': qty,
-        'workingType': 'MARK_PRICE',
+        'workingType': 'CONTRACT_PRICE',
         'reduceOnly': 'true'
     }
     return binance_request('POST', '/fapi/v1/algoOrder', params)
@@ -216,23 +235,30 @@ def manage_positions_once():
             total_qty = 0.0
             weighted_exit_sum = 0.0
             
-            if trades:
-                closing_side = 'SELL' if side == 'LONG' else 'BUY'
-                matching_trades = [t for t in trades if t.get('side') == closing_side]
-                if matching_trades:
-                    for t in matching_trades:
-                        try:
-                            total_realized_pnl += float(t.get('realizedPnl', 0))
-                            q = float(t.get('qty', 0))
-                            pr = float(t.get('price', entry))
-                            total_qty += q
-                            weighted_exit_sum += pr * q
-                        except:
-                            pass
-                    if total_qty > 0:
-                        exit_price = weighted_exit_sum / total_qty
+            if matching_trades:
+                for t in matching_trades:
+                    try:
+                        total_realized_pnl += float(t.get('realizedPnl', 0))
+                        q = float(t.get('qty', 0))
+                        pr = float(t.get('price', entry))
+                        total_qty += q
+                        weighted_exit_sum += pr * q
+                    except:
+                        pass
+                if total_qty > 0:
+                    exit_price = weighted_exit_sum / total_qty
+                else:
+                    exit_price = float(matching_trades[-1].get('price', entry))
+            else:
+                # Fallback to current ticker price if userTrades didn't return closing trades yet
+                try:
+                    r = binance_request('GET', '/fapi/v1/ticker/price', {'symbol': sym})
+                    if r and 'price' in r:
+                        exit_price = float(r['price'])
                     else:
-                        exit_price = float(matching_trades[-1].get('price', entry))
+                        exit_price = entry
+                except:
+                    exit_price = entry
             
             try:
                 if entry > 0 and total_qty > 0:
@@ -242,15 +268,27 @@ def manage_positions_once():
             except:
                 pnl_pct = 0.0
 
-            status_icon = "🎯 *TAKE PROFIT HIT*" if total_realized_pnl >= 0 else "🛑 *STOP LOSS HIT*"
-            if abs(total_realized_pnl) < 0.05 and abs(pnl_pct) < 0.05:
+            # Determine status icon purely based on actual trade PnL
+            if total_realized_pnl > 0 or pnl_pct > 0:
+                status_icon = "🎯 *TAKE PROFIT HIT*"
+            else:
+                status_icon = "🛑 *STOP LOSS HIT*"
+
+            if abs(pnl_pct) < 0.05 and abs(total_realized_pnl) < 0.05:
                 status_icon = "🏁 *TRADE CLOSED*"
+
+            if exit_price > 1000:
+                exit_price_str = f"{exit_price:.2f}"
+            elif exit_price > 1:
+                exit_price_str = f"{exit_price:.4f}"
+            else:
+                exit_price_str = f"{exit_price:.5f}"
 
             msg = (
                 f"{status_icon}\n\n"
                 f"🔹 *{sym}* ({side})\n"
                 f"📥 Entry: ${entry}\n"
-                f"📤 Exit: ${exit_price}\n"
+                f"📤 Exit: ${exit_price_str}\n"
                 f"💰 PnL: *{pnl_pct:+.2f}%* (${total_realized_pnl:+.2f})\n\n"
                 f"⏰ {datetime.now(timezone(timedelta(hours=7))).strftime('%H:%M WIB')}"
             )

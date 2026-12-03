@@ -126,7 +126,7 @@ def place_verified_tp(symbol, side, entry, quantity, precision, dry_run=False):
             'triggerPrice': float(quantized_price),
             'quantity': float(quantized_qty),
             'reduceOnly': 'true',
-            'workingType': 'MARK_PRICE',
+            'workingType': 'CONTRACT_PRICE',
             'clientAlgoId': tp_client_id,
         }
         
