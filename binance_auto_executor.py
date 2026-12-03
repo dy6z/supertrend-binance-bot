@@ -50,8 +50,8 @@ MARGIN_USD = 10  # $10 per trade
 LEVERAGE = 20    # 20x leverage
 MAX_TP_PCT = 0.018  # +/-1.8%
 MAX_ST_DISTANCE_PCT = 5.0  # Execute only signals with ST distance <= 5%
-MAX_AUTO_POSITIONS = 2   # Autonomous positions owned by this executor
-MAX_TOTAL_POSITIONS = 4  # Preserve room for up to two manual positions
+MAX_AUTO_POSITIONS = 3   # Autonomous positions owned by this executor
+MAX_TOTAL_POSITIONS = 5  # Preserve room for manual positions
 STATE_FILE = '/home/dy6z/.hermes/scripts/auto_executor_state.json'
 SCANNER_STATE_FILE = '/home/dy6z/.hermes/scripts/supertrend_bb_state.json'
 
@@ -97,7 +97,7 @@ def binance_request(method, endpoint, params=None, signed=True):
                 params['timestamp'] = response.json()['serverTime']
             except Exception:
                 params['timestamp'] = int(time.time() * 1000)
-            params['recvWindow'] = 10000
+            params['recvWindow'] = 20000
             params['signature'] = sign_request(params)
 
         url = f"{BASE_URL}{endpoint}"
@@ -114,14 +114,14 @@ def binance_request(method, endpoint, params=None, signed=True):
             payload = response.json()
             if response.status_code >= 400:
                 code = int(payload.get('code', 0) or 0) if isinstance(payload, dict) else 0
-                if (response.status_code == 401 and code == -2015) or (response.status_code == 400 and code == -1022):
+                if (response.status_code == 401 and code == -2015) or (response.status_code == 400 and code in (-1021, -1022)):
                     if attempt < 2:
                         time.sleep(0.5)
                         continue
                 raise RuntimeError(f"Binance HTTP {response.status_code}: {payload}")
             if isinstance(payload, dict) and int(payload.get('code', 0) or 0) < 0:
                 code = int(payload.get('code'))
-                if code in (-2015, -1022) and attempt < 2:
+                if code in (-2015, -1021, -1022) and attempt < 2:
                     time.sleep(0.5)
                     continue
                 raise RuntimeError(f"Binance API error: {payload}")
@@ -251,7 +251,7 @@ def tp_matches(order, symbol, side, quantity, trigger, client_id=None):
             and str(order.get('clientAlgoId', '')).startswith('stauto-tp-')
             and (client_id is None or order.get('clientAlgoId') == client_id)
             and str(order.get('reduceOnly', '')).lower() == 'true'
-            and order.get('workingType') == 'MARK_PRICE'
+            and order.get('workingType') == 'CONTRACT_PRICE'
             and order.get('orderType', order.get('type')) in {'TAKE_PROFIT', 'TAKE_PROFIT_MARKET'}
             and str(order.get('algoStatus', order.get('status', 'NEW'))).upper() == 'NEW'
             and Decimal(str(order.get('quantity', order.get('origQty', 0)))) == Decimal(str(quantity))
